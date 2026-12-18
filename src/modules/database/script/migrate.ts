@@ -1,8 +1,3 @@
-/**
- * `npm run db:migrate`: applies pending migrations to the Postgres database in DATABASE_URL, then exits.
- * Run it as a release step before new API instances start, so several instances booting at once
- * never race to migrate.
- */
 import pg from 'pg';
 import { drizzle } from 'drizzle-orm/node-postgres';
 import { migrate } from 'drizzle-orm/node-postgres/migrator';

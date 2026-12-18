@@ -30,8 +30,9 @@ and response. It is written by hand and everything else follows it:
    Each deletion is logged, and the file's name and token are wiped from its row.
 
 Every call after the first sends the token in `X-File-Token`. Only its hash is stored, and a wrong token
-gets the same 404 as a file that doesn't exist. Every error has the same shape: `{ statusCode, code,
-message, details? }`.
+gets the same 404 as a file that doesn't exist. Errors carry facts, not sentences: `{ statusCode, code }`
+plus whatever that code needs (`content_mismatch` adds `declaredType` and `detectedType`, for example),
+and the web app writes its own message. `ApiError` in the spec lists every code and its fields.
 
 ## Where things are
 

@@ -17,6 +17,10 @@ info:
     Every call after the first sends the token in the `X-File-Token` header. A wrong token gets the same
     `404` as a file that doesn't exist.
 
+    **Errors** carry no sentences. Each has a `code`, plus the facts that code needs (`ApiError` lists
+    them), and the web app writes its own message from those. A code the app doesn't know should get its
+    default error screen.
+
     This file is the contract. `npm run generate` turns it into TypeScript interfaces in `spec/gen/` for the
     API, and the web app generates its Angular interfaces from the same file.
 servers:
@@ -63,9 +67,11 @@ paths:
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/ApiError'
+                $ref: '#/components/schemas/FileTooLargeError'
         '429':
           $ref: '#/components/responses/TooManyRequests'
+        default:
+          $ref: '#/components/responses/UnexpectedError'
 
   /v1/files/{id}/complete:
     post:
@@ -93,7 +99,7 @@ paths:
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/ApiError'
+                $ref: '#/components/schemas/SimpleError'
         '422':
           description: |
             The upload was rejected and deleted. `size_mismatch`: not the declared size.
@@ -101,7 +107,16 @@ paths:
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/ApiError'
+                oneOf:
+                  - $ref: '#/components/schemas/SizeMismatchError'
+                  - $ref: '#/components/schemas/ContentMismatchError'
+                discriminator:
+                  propertyName: code
+                  mapping:
+                    size_mismatch: '#/components/schemas/SizeMismatchError'
+                    content_mismatch: '#/components/schemas/ContentMismatchError'
+        default:
+          $ref: '#/components/responses/UnexpectedError'
 
   /v1/files/{id}:
     get:
@@ -123,6 +138,8 @@ paths:
           $ref: '#/components/responses/ValidationFailed'
         '404':
           $ref: '#/components/responses/FileNotFound'
+        default:
+          $ref: '#/components/responses/UnexpectedError'
     delete:
       tags: [Files]
       operationId: deleteFile
@@ -139,6 +156,8 @@ paths:
           $ref: '#/components/responses/ValidationFailed'
         '404':
           $ref: '#/components/responses/FileNotFound'
+        default:
+          $ref: '#/components/responses/UnexpectedError'
 
   /v1/files/{id}/download:
     get:
@@ -165,7 +184,9 @@ paths:
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/ApiError'
+                $ref: '#/components/schemas/SimpleError'
+        default:
+          $ref: '#/components/responses/UnexpectedError'
 
   /v1/storage:
     put:
@@ -230,17 +251,19 @@ paths:
               schema:
                 $ref: '#/components/schemas/CleanupResult'
         '401':
-          description: Missing or wrong secret.
+          description: '`unauthorized`: missing or wrong secret.'
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/ApiError'
+                $ref: '#/components/schemas/SimpleError'
         '404':
-          description: No internal secret is configured.
+          description: '`not_found`: no internal secret is configured.'
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/ApiError'
+                $ref: '#/components/schemas/SimpleError'
+        default:
+          $ref: '#/components/responses/UnexpectedError'
 
   /health:
     get:
@@ -258,11 +281,13 @@ paths:
         '429':
           $ref: '#/components/responses/TooManyRequests'
         '503':
-          description: The database is unreachable.
+          description: '`service_unavailable`: the database is unreachable.'
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/ApiError'
+                $ref: '#/components/schemas/SimpleError'
+        default:
+          $ref: '#/components/responses/UnexpectedError'
 
 components:
   securitySchemes:
@@ -294,19 +319,25 @@ components:
 
   responses:
     ValidationFailed:
-      description: '`validation_failed`: the request body or a parameter is invalid; `details` says which.'
+      description: '`validation_failed`: the request body or a parameter is invalid; `issues` says which.'
       content:
         application/json:
           schema:
-            $ref: '#/components/schemas/ApiError'
+            $ref: '#/components/schemas/ValidationFailedError'
     FileNotFound:
       description: '`file_not_found`: no such file, it was deleted, or the token is wrong.'
       content:
         application/json:
           schema:
-            $ref: '#/components/schemas/ApiError'
+            $ref: '#/components/schemas/SimpleError'
     TooManyRequests:
-      description: '`too_many_requests`: slow down.'
+      description: '`too_many_requests`: slow down; `retryAfterSeconds` says for how long.'
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/TooManyRequestsError'
+    UnexpectedError:
+      description: Any other error, such as `internal_error`. Show the default error.
       content:
         application/json:
           schema:
@@ -433,38 +464,160 @@ components:
           type: string
           enum: [up]
 
-    ApiErrorCode:
-      type: string
-      description: A stable, machine-readable reason. The web app chooses its message from this.
-      enum:
-        - validation_failed
-        - file_not_found
-        - file_too_large
-        - upload_missing
-        - size_mismatch
-        - content_mismatch
-        - not_ready
-        - unauthorized
-        - forbidden
-        - not_found
-        - too_many_requests
-        - service_unavailable
-        - internal_error
-
     ApiError:
+      description: |
+        Every error the API sends, told apart by `code`. Errors carry facts, not sentences: the web app
+        writes the message. `statusCode` repeats the HTTP status.
+      oneOf:
+        - $ref: '#/components/schemas/ValidationFailedError'
+        - $ref: '#/components/schemas/FileTooLargeError'
+        - $ref: '#/components/schemas/SizeMismatchError'
+        - $ref: '#/components/schemas/ContentMismatchError'
+        - $ref: '#/components/schemas/TooManyRequestsError'
+        - $ref: '#/components/schemas/SimpleError'
+      discriminator:
+        propertyName: code
+        mapping:
+          validation_failed: '#/components/schemas/ValidationFailedError'
+          file_too_large: '#/components/schemas/FileTooLargeError'
+          size_mismatch: '#/components/schemas/SizeMismatchError'
+          content_mismatch: '#/components/schemas/ContentMismatchError'
+          too_many_requests: '#/components/schemas/TooManyRequestsError'
+          file_not_found: '#/components/schemas/SimpleError'
+          upload_missing: '#/components/schemas/SimpleError'
+          not_ready: '#/components/schemas/SimpleError'
+          unauthorized: '#/components/schemas/SimpleError'
+          forbidden: '#/components/schemas/SimpleError'
+          not_found: '#/components/schemas/SimpleError'
+          service_unavailable: '#/components/schemas/SimpleError'
+          request_failed: '#/components/schemas/SimpleError'
+          internal_error: '#/components/schemas/SimpleError'
+
+    SimpleError:
       type: object
       additionalProperties: false
-      required: [statusCode, code, message]
+      required: [statusCode, code]
+      description: An error whose code says everything.
       properties:
         statusCode:
           type: integer
         code:
-          $ref: '#/components/schemas/ApiErrorCode'
-        message:
           type: string
-          description: A sentence a person can read.
-        details:
+          description: |
+            `file_not_found`, `upload_missing`, `not_ready`: see the endpoint. `unauthorized`, `forbidden`,
+            `not_found`: the internal and storage routes. `service_unavailable`: try again shortly.
+            `request_failed` (a 4xx) and `internal_error` (a 5xx): nothing more specific is known; show the
+            default error.
+          enum:
+            - file_not_found
+            - upload_missing
+            - not_ready
+            - unauthorized
+            - forbidden
+            - not_found
+            - service_unavailable
+            - request_failed
+            - internal_error
+
+    ValidationFailedError:
+      type: object
+      additionalProperties: false
+      required: [statusCode, code, issues]
+      properties:
+        statusCode:
+          type: integer
+          const: 400
+        code:
+          type: string
+          const: validation_failed
+        issues:
           type: array
-          description: For `validation_failed`, one entry per invalid field.
+          description: One entry per problem. Empty when the body isn't JSON at all.
           items:
-            type: string
+            $ref: '#/components/schemas/ValidationIssue'
+
+    ValidationIssue:
+      type: object
+      additionalProperties: false
+      required: [rule]
+      properties:
+        field:
+          type: string
+          description: The field, as a dotted path (`contentType`). Absent when the problem is the whole value, such as an invalid `{id}`.
+          examples: [contentType]
+        rule:
+          type: string
+          description: |
+            What is wrong with it: `invalid_type`, `invalid_value` (not one of the allowed values),
+            `invalid_format`, `too_small`, `too_big`, `unrecognized_keys` (a field that shouldn't be sent).
+          examples: [invalid_value]
+
+    FileTooLargeError:
+      type: object
+      additionalProperties: false
+      required: [statusCode, code, size, maxSize]
+      properties:
+        statusCode:
+          type: integer
+          const: 413
+        code:
+          type: string
+          const: file_too_large
+        size:
+          type: integer
+          description: The declared size, in bytes.
+        maxSize:
+          type: integer
+          description: The largest size accepted, in bytes.
+
+    SizeMismatchError:
+      type: object
+      additionalProperties: false
+      required: [statusCode, code, declaredSize, uploadedSize]
+      properties:
+        statusCode:
+          type: integer
+          const: 422
+        code:
+          type: string
+          const: size_mismatch
+        declaredSize:
+          type: integer
+          description: Bytes, as declared when the file was created.
+        uploadedSize:
+          type: integer
+          description: Bytes that arrived. Usually an interrupted upload; try again.
+
+    ContentMismatchError:
+      type: object
+      additionalProperties: false
+      required: [statusCode, code, declaredType, detectedType]
+      properties:
+        statusCode:
+          type: integer
+          const: 422
+        code:
+          type: string
+          const: content_mismatch
+        declaredType:
+          $ref: '#/components/schemas/AcceptedContentType'
+        detectedType:
+          type: [string, 'null']
+          description: What the first bytes say the file really is, or `null` when they match no known type.
+          examples: [image/png]
+
+    TooManyRequestsError:
+      type: object
+      additionalProperties: false
+      required: [statusCode, code, retryAfterSeconds]
+      properties:
+        statusCode:
+          type: integer
+          const: 429
+        code:
+          type: string
+          const: too_many_requests
+        retryAfterSeconds:
+          type: integer
+          minimum: 0
+          description: Also sent as the `Retry-After` header.

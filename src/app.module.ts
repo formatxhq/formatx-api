@@ -9,19 +9,12 @@ import { FilesModule } from './modules/files/files.module.js';
 import { HealthModule } from './modules/health/health.module.js';
 import { StorageModule } from './modules/storage/storage.module.js';
 
-/**
- * The whole API. Each feature lives in src/modules/<name>/ with its own controller, service, dto,
- * guard and so on; src/common/ holds what every module shares.
- */
 @Module({
   imports: [
-    // infrastructure
     ConfigModule,
     DatabaseModule,
     StorageModule,
-    // a per-IP ceiling for every route; busier routes set tighter limits with @Throttle()
     ThrottlerModule.forRoot([{ name: 'default', ttl: 60_000, limit: 120 }]),
-    // features
     FilesModule,
     CleanupModule,
     HealthModule,

@@ -56,7 +56,9 @@ describe('Files (e2e)', () => {
       .buffer(true)
       .expect(200);
     expect(Buffer.from(downloaded.body as Buffer).equals(PDF_BYTES)).toBe(true);
-    expect(downloaded.headers['content-disposition']).toContain('Resume_2026.pdf');
+    // A download, never a page: the browser must not run what was uploaded.
+    expect(downloaded.headers['content-disposition']).toBe('attachment; filename="Resume_2026.pdf"');
+    expect(downloaded.headers['x-content-type-options']).toBe('nosniff');
 
     // 5. Delete it: gone, the row wiped, the deletion recorded.
     const deleted = await request(server).delete(`/v1/files/${created.file.id}`).set(auth).expect(204);
@@ -83,7 +85,7 @@ describe('Files (e2e)', () => {
       .set('x-file-token', created.token)
       .expect(404);
     expectToMatchSpec(missing, 'get', '/v1/files/{id}');
-    expect(missing.body.code).toBe('file_not_found');
+    expect(missing.body).toEqual({ statusCode: 404, code: 'file_not_found' });
 
     // Still there for its real owner.
     await request(server).get(`/v1/files/${id}`).set('x-file-token', created.token).expect(200);
@@ -102,7 +104,12 @@ describe('Files (e2e)', () => {
       .set('x-file-token', created.token)
       .expect(422);
     expectToMatchSpec(res, 'post', '/v1/files/{id}/complete');
-    expect(res.body.code).toBe('content_mismatch');
+    expect(res.body).toEqual({
+      statusCode: 422,
+      code: 'content_mismatch',
+      declaredType: 'application/pdf',
+      detectedType: 'image/png',
+    });
 
     await request(server).get(`/v1/files/${created.file.id}`).set('x-file-token', created.token).expect(404);
     expect(await deletionReasons(created.file.id)).toEqual(['rejected']);
@@ -116,7 +123,7 @@ describe('Files (e2e)', () => {
       .set('x-file-token', created.token)
       .expect(409);
     expectToMatchSpec(res, 'post', '/v1/files/{id}/complete');
-    expect(res.body.code).toBe('upload_missing');
+    expect(res.body).toEqual({ statusCode: 409, code: 'upload_missing' });
   });
 
   it('refuses a download before the upload is confirmed', async () => {
@@ -127,7 +134,7 @@ describe('Files (e2e)', () => {
       .set('x-file-token', created.token)
       .expect(409);
     expectToMatchSpec(res, 'get', '/v1/files/{id}/download');
-    expect(res.body.code).toBe('not_ready');
+    expect(res.body).toEqual({ statusCode: 409, code: 'not_ready' });
   });
 
   it('refuses an upload of a different size than was signed', async () => {
@@ -143,16 +150,17 @@ describe('Files (e2e)', () => {
       .send({ name: 'big.pdf', contentType: 'application/pdf', size: 50_000_001 })
       .expect(413);
     expectToMatchSpec(tooBig, 'post', '/v1/files');
-    expect(tooBig.body.code).toBe('file_too_large');
+    expect(tooBig.body).toEqual({ statusCode: 413, code: 'file_too_large', size: 50_000_001, maxSize: 50_000_000 });
 
     const wrongType = await request(server)
       .post('/v1/files')
       .send({ name: 'page.html', contentType: 'text/html', size: 10 })
       .expect(400);
     expectToMatchSpec(wrongType, 'post', '/v1/files');
-    expect(wrongType.body).toMatchObject({
+    expect(wrongType.body).toEqual({
+      statusCode: 400,
       code: 'validation_failed',
-      details: [expect.stringContaining('contentType')],
+      issues: [{ field: 'contentType', rule: 'invalid_value' }],
     });
 
     const extraField = await request(server)
@@ -160,9 +168,24 @@ describe('Files (e2e)', () => {
       .send({ name: 'a.pdf', contentType: 'application/pdf', size: 10, owner: 'someone' })
       .expect(400);
     expectToMatchSpec(extraField, 'post', '/v1/files');
+    expect(extraField.body.issues).toEqual([{ field: 'owner', rule: 'unrecognized_keys' }]);
 
     const badId = await request(server).get('/v1/files/not-a-uuid').set('x-file-token', 'x').expect(400);
     expectToMatchSpec(badId, 'get', '/v1/files/{id}');
+    expect(badId.body.issues).toEqual([{ rule: 'invalid_format' }]);
+  });
+
+  it('tells a client that sends too many requests how long to wait', async () => {
+    // Its own app, so these requests don't count against the other tests' limit.
+    const { app: limited, server: limitedServer } = await createTestApp();
+    for (let i = 0; i < 30; i++) await request(limitedServer).post('/v1/files').send({}).expect(400);
+
+    const res = await request(limitedServer).post('/v1/files').send({}).expect(429);
+    expectToMatchSpec(res, 'post', '/v1/files');
+    expect(res.body).toEqual({ statusCode: 429, code: 'too_many_requests', retryAfterSeconds: expect.any(Number) });
+    expect(res.body.retryAfterSeconds).toBeGreaterThan(0);
+    expect(res.headers['retry-after']).toBe(String(res.body.retryAfterSeconds));
+    await limited.close();
   });
 
   it('cleans up file names before storing them', async () => {

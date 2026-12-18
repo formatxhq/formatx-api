@@ -32,6 +32,6 @@ describe('API contract (e2e)', () => {
 
   it('answers unknown routes in the ApiError shape', async () => {
     const res = await request(server).get('/v1/nope').expect(404);
-    expect(res.body).toEqual({ statusCode: 404, code: 'not_found', message: 'Not found.' });
+    expect(res.body).toEqual({ statusCode: 404, code: 'not_found' });
   });
 });

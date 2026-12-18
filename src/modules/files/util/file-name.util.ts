@@ -1,22 +1,21 @@
 const MAX_NAME_LENGTH = 200;
 const FALLBACK_NAME = 'document.pdf';
 
-/** Control characters, plus the ones Windows and macOS reject in file names. */
-// oxlint-disable-next-line no-control-regex -- matching control characters is the point
-const UNSAFE_CHARACTERS = /[\u0000-\u001f\u007f<>:"|?*]/g;
+const UNSAFE_CHARACTERS = new Set('<>:"|?*');
 
-/**
- * Makes a user-supplied file name safe to store and to send back in a download header.
- * It only affects the name people see: storage keys are IDs, never names.
- */
+function isSafeCharacter(character: string): boolean {
+  const code = character.charCodeAt(0);
+  return code > 0x1f && code !== 0x7f && !UNSAFE_CHARACTERS.has(character);
+}
+
 export function sanitizeFileName(raw: string): string {
   const withoutFolders = raw.split(/[/\\]/).pop() ?? '';
-  const cleaned = withoutFolders
-    .normalize('NFC')
-    .replace(UNSAFE_CHARACTERS, '')
+  const cleaned = [...withoutFolders.normalize('NFC')]
+    .filter(isSafeCharacter)
+    .join('')
     .replace(/\s+/g, ' ')
     .trim()
-    .replace(/^\.+/, ''); // no hidden files
+    .replace(/^\.+/, '');
 
   if (!cleaned) return FALLBACK_NAME;
   if (cleaned.length <= MAX_NAME_LENGTH) return cleaned;
