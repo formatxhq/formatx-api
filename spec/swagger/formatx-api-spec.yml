@@ -1,0 +1,623 @@
+openapi: 3.1.0
+info:
+  title: FormatX API
+  version: 0.1.0
+  description: |
+    Uploads, PDF jobs and automatic deletion for FormatX.
+
+    **How an anonymous file moves through the API**
+
+    1. `POST /v1/files` reserves a file and returns a one-time upload link plus a file token.
+    2. The browser sends the bytes to that link with `PUT`. They go straight to storage, not through the API.
+    3. `POST /v1/files/{id}/complete` checks what arrived: the exact size, and the first bytes must match
+       the declared type. A mismatch deletes the file.
+    4. `GET /v1/files/{id}/download` returns a short-lived download link.
+    5. The file is deleted when `expiresAt` passes, or right away with `DELETE /v1/files/{id}`.
+
+    Every call after the first sends the token in the `X-File-Token` header. A wrong token gets the same
+    `404` as a file that doesn't exist.
+
+    **Errors** carry no sentences. Each has a `code`, plus the facts that code needs (`ApiError` lists
+    them), and the web app writes its own message from those. A code the app doesn't know should get its
+    default error screen.
+
+    This file is the contract. `npm run generate` turns it into TypeScript interfaces in `spec/gen/` for the
+    API, and the web app generates its Angular interfaces from the same file.
+servers:
+  - description: Local
+    url: http://localhost:8080
+tags:
+  - name: Files
+    description: Anonymous file upload, verification, download and deletion.
+  - name: Storage (development)
+    description: |
+      Stand-ins for R2's signed URLs when files are stored locally. Clients never build these URLs;
+      they use the `upload.url` and download `url` the Files endpoints return. In production (R2) these
+      routes return `404`.
+  - name: Internal
+    description: Called by Cloudflare, not by browsers.
+  - name: Health
+    description: Liveness and readiness for Cloudflare.
+
+paths:
+  /v1/files:
+    post:
+      tags: [Files]
+      operationId: createFile
+      security: []
+      summary: Reserve a file and get a one-time upload link
+      description: Rate-limited to 30 requests a minute per IP.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreateFileRequest'
+      responses:
+        '201':
+          description: File reserved. Upload the bytes to `upload.url` within 15 minutes.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CreateFileResponse'
+        '400':
+          $ref: '#/components/responses/ValidationFailed'
+        '413':
+          description: '`file_too_large`: the declared size is over the limit.'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/FileTooLargeError'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        default:
+          $ref: '#/components/responses/UnexpectedError'
+
+  /v1/files/{id}/complete:
+    post:
+      tags: [Files]
+      operationId: completeFile
+      summary: Confirm an upload and check what arrived
+      description: Safe to call twice; a file that is already ready is returned as it is.
+      security:
+        - FileToken: []
+      parameters:
+        - $ref: '#/components/parameters/FileId'
+      responses:
+        '200':
+          description: The file is ready to use.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/FileView'
+        '400':
+          $ref: '#/components/responses/ValidationFailed'
+        '404':
+          $ref: '#/components/responses/FileNotFound'
+        '409':
+          description: '`upload_missing`: nothing has been uploaded to the link yet.'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SimpleError'
+        '422':
+          description: |
+            The upload was rejected and deleted. `size_mismatch`: not the declared size.
+            `content_mismatch`: its first bytes are not the declared type.
+          content:
+            application/json:
+              schema:
+                oneOf:
+                  - $ref: '#/components/schemas/SizeMismatchError'
+                  - $ref: '#/components/schemas/ContentMismatchError'
+                discriminator:
+                  propertyName: code
+                  mapping:
+                    size_mismatch: '#/components/schemas/SizeMismatchError'
+                    content_mismatch: '#/components/schemas/ContentMismatchError'
+        default:
+          $ref: '#/components/responses/UnexpectedError'
+
+  /v1/files/{id}:
+    get:
+      tags: [Files]
+      operationId: getFile
+      summary: Get a file's details, including when it will be deleted
+      security:
+        - FileToken: []
+      parameters:
+        - $ref: '#/components/parameters/FileId'
+      responses:
+        '200':
+          description: The file.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/FileView'
+        '400':
+          $ref: '#/components/responses/ValidationFailed'
+        '404':
+          $ref: '#/components/responses/FileNotFound'
+        default:
+          $ref: '#/components/responses/UnexpectedError'
+    delete:
+      tags: [Files]
+      operationId: deleteFile
+      summary: Delete a file now
+      description: Removes it from storage immediately and records the deletion.
+      security:
+        - FileToken: []
+      parameters:
+        - $ref: '#/components/parameters/FileId'
+      responses:
+        '204':
+          description: Deleted.
+        '400':
+          $ref: '#/components/responses/ValidationFailed'
+        '404':
+          $ref: '#/components/responses/FileNotFound'
+        default:
+          $ref: '#/components/responses/UnexpectedError'
+
+  /v1/files/{id}/download:
+    get:
+      tags: [Files]
+      operationId: getDownloadLink
+      summary: Get a 5-minute download link
+      security:
+        - FileToken: []
+      parameters:
+        - $ref: '#/components/parameters/FileId'
+      responses:
+        '200':
+          description: A link that downloads the file under its original name.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DownloadLink'
+        '400':
+          $ref: '#/components/responses/ValidationFailed'
+        '404':
+          $ref: '#/components/responses/FileNotFound'
+        '409':
+          description: '`not_ready`: the upload hasn''t been confirmed yet.'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SimpleError'
+        default:
+          $ref: '#/components/responses/UnexpectedError'
+
+  /v1/storage:
+    put:
+      tags: [Storage (development)]
+      operationId: receiveSignedUpload
+      security: []
+      summary: Receive an upload to an app-signed URL
+      description: |
+        The signature, expiry, `Content-Type` and `Content-Length` in the URL must all match.
+        Send the headers from `upload.headers` exactly.
+      parameters:
+        - $ref: '#/components/parameters/SignedUrlQuery'
+      requestBody:
+        required: true
+        content:
+          application/octet-stream:
+            schema:
+              type: string
+              contentEncoding: binary
+      responses:
+        '200':
+          description: Stored.
+        '400':
+          description: The body is not the signed length.
+        '403':
+          description: The signature, expiry or headers don't match.
+        '404':
+          description: Files are stored in R2, which serves these URLs itself.
+    get:
+      tags: [Storage (development)]
+      operationId: serveSignedDownload
+      security: []
+      summary: Serve a download from an app-signed URL
+      parameters:
+        - $ref: '#/components/parameters/SignedUrlQuery'
+      responses:
+        '200':
+          description: The file, as an attachment under its original name.
+          content:
+            application/octet-stream:
+              schema:
+                type: string
+                contentEncoding: binary
+        '403':
+          description: The signature or expiry doesn't match.
+        '404':
+          description: Files are stored in R2, which serves these URLs itself.
+
+  /internal/cleanup:
+    post:
+      tags: [Internal]
+      operationId: runCleanup
+      summary: Delete every file whose time is up
+      description: Called every 5 minutes by a Cloudflare cron Worker. Returns 404 when no secret is configured.
+      security:
+        - InternalSecret: []
+      responses:
+        '200':
+          description: How many files were deleted.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CleanupResult'
+        '401':
+          description: '`unauthorized`: missing or wrong secret.'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SimpleError'
+        '404':
+          description: '`not_found`: no internal secret is configured.'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SimpleError'
+        default:
+          $ref: '#/components/responses/UnexpectedError'
+
+  /health:
+    get:
+      tags: [Health]
+      operationId: getHealth
+      security: []
+      summary: Check that the API can reach its database
+      responses:
+        '200':
+          description: Healthy.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HealthStatus'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        '503':
+          description: '`service_unavailable`: the database is unreachable.'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SimpleError'
+        default:
+          $ref: '#/components/responses/UnexpectedError'
+
+components:
+  securitySchemes:
+    FileToken:
+      type: apiKey
+      in: header
+      name: X-File-Token
+      description: The `token` returned when the file was created. Only its hash is stored.
+    InternalSecret:
+      type: http
+      scheme: bearer
+      description: The `INTERNAL_SECRET` setting.
+
+  parameters:
+    FileId:
+      name: id
+      in: path
+      required: true
+      schema:
+        type: string
+        format: uuid
+    SignedUrlQuery:
+      name: signature
+      in: query
+      required: true
+      description: Part of the signed URL. Use the URL exactly as returned.
+      schema:
+        type: string
+
+  responses:
+    ValidationFailed:
+      description: '`validation_failed`: the request body or a parameter is invalid; `issues` says which.'
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ValidationFailedError'
+    FileNotFound:
+      description: '`file_not_found`: no such file, it was deleted, or the token is wrong.'
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/SimpleError'
+    TooManyRequests:
+      description: '`too_many_requests`: slow down; `retryAfterSeconds` says for how long.'
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/TooManyRequestsError'
+    UnexpectedError:
+      description: Any other error, such as `internal_error`. Show the default error.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ApiError'
+
+  schemas:
+    AcceptedContentType:
+      type: string
+      description: The file types the tools accept.
+      enum: [application/pdf, image/png, image/jpeg, image/webp, image/heic]
+
+    FileStatus:
+      type: string
+      description: '`pending` until the upload is confirmed, then `ready`.'
+      enum: [pending, ready]
+
+    CreateFileRequest:
+      type: object
+      additionalProperties: false
+      required: [name, contentType, size]
+      properties:
+        name:
+          type: string
+          minLength: 1
+          maxLength: 1000
+          description: The file's name. Folders and unsafe characters are removed before it is stored.
+          examples: [Resume_2026.pdf]
+        contentType:
+          $ref: '#/components/schemas/AcceptedContentType'
+        size:
+          type: integer
+          minimum: 1
+          description: The exact size in bytes. The upload must match it.
+
+    FileView:
+      type: object
+      additionalProperties: false
+      required: [id, name, contentType, size, status, createdAt, expiresAt]
+      properties:
+        id:
+          type: string
+          format: uuid
+        name:
+          type: string
+        contentType:
+          $ref: '#/components/schemas/AcceptedContentType'
+        size:
+          type: integer
+          minimum: 1
+          description: Bytes.
+        status:
+          $ref: '#/components/schemas/FileStatus'
+        createdAt:
+          type: string
+          format: date-time
+        expiresAt:
+          type: [string, 'null']
+          format: date-time
+          description: When the file will be deleted. The web app counts down to this. `null` for files that are kept.
+
+    SignedUpload:
+      type: object
+      additionalProperties: false
+      required: [url, method, headers, expiresAt]
+      properties:
+        url:
+          type: string
+          format: uri
+        method:
+          type: string
+          enum: [PUT]
+        headers:
+          type: object
+          description: Send these headers exactly as they are.
+          additionalProperties:
+            type: string
+        expiresAt:
+          type: string
+          format: date-time
+
+    CreateFileResponse:
+      type: object
+      additionalProperties: false
+      required: [file, token, upload]
+      properties:
+        file:
+          $ref: '#/components/schemas/FileView'
+        token:
+          type: string
+          description: Keep it; every later call for this file needs it in `X-File-Token`. It is shown only once.
+        upload:
+          $ref: '#/components/schemas/SignedUpload'
+
+    DownloadLink:
+      type: object
+      additionalProperties: false
+      required: [url, expiresAt]
+      properties:
+        url:
+          type: string
+          format: uri
+        expiresAt:
+          type: string
+          format: date-time
+
+    CleanupResult:
+      type: object
+      additionalProperties: false
+      required: [deleted]
+      properties:
+        deleted:
+          type: integer
+          minimum: 0
+
+    HealthStatus:
+      type: object
+      additionalProperties: false
+      required: [status, database]
+      properties:
+        status:
+          type: string
+          enum: [ok]
+        database:
+          type: string
+          enum: [up]
+
+    ApiError:
+      description: |
+        Every error the API sends, told apart by `code`. Errors carry facts, not sentences: the web app
+        writes the message. `statusCode` repeats the HTTP status.
+      oneOf:
+        - $ref: '#/components/schemas/ValidationFailedError'
+        - $ref: '#/components/schemas/FileTooLargeError'
+        - $ref: '#/components/schemas/SizeMismatchError'
+        - $ref: '#/components/schemas/ContentMismatchError'
+        - $ref: '#/components/schemas/TooManyRequestsError'
+        - $ref: '#/components/schemas/SimpleError'
+      discriminator:
+        propertyName: code
+        mapping:
+          validation_failed: '#/components/schemas/ValidationFailedError'
+          file_too_large: '#/components/schemas/FileTooLargeError'
+          size_mismatch: '#/components/schemas/SizeMismatchError'
+          content_mismatch: '#/components/schemas/ContentMismatchError'
+          too_many_requests: '#/components/schemas/TooManyRequestsError'
+          file_not_found: '#/components/schemas/SimpleError'
+          upload_missing: '#/components/schemas/SimpleError'
+          not_ready: '#/components/schemas/SimpleError'
+          unauthorized: '#/components/schemas/SimpleError'
+          forbidden: '#/components/schemas/SimpleError'
+          not_found: '#/components/schemas/SimpleError'
+          service_unavailable: '#/components/schemas/SimpleError'
+          request_failed: '#/components/schemas/SimpleError'
+          internal_error: '#/components/schemas/SimpleError'
+
+    SimpleError:
+      type: object
+      additionalProperties: false
+      required: [statusCode, code]
+      description: An error whose code says everything.
+      properties:
+        statusCode:
+          type: integer
+        code:
+          type: string
+          description: |
+            `file_not_found`, `upload_missing`, `not_ready`: see the endpoint. `unauthorized`, `forbidden`,
+            `not_found`: the internal and storage routes. `service_unavailable`: try again shortly.
+            `request_failed` (a 4xx) and `internal_error` (a 5xx): nothing more specific is known; show the
+            default error.
+          enum:
+            - file_not_found
+            - upload_missing
+            - not_ready
+            - unauthorized
+            - forbidden
+            - not_found
+            - service_unavailable
+            - request_failed
+            - internal_error
+
+    ValidationFailedError:
+      type: object
+      additionalProperties: false
+      required: [statusCode, code, issues]
+      properties:
+        statusCode:
+          type: integer
+          const: 400
+        code:
+          type: string
+          const: validation_failed
+        issues:
+          type: array
+          description: One entry per problem. Empty when the body isn't JSON at all.
+          items:
+            $ref: '#/components/schemas/ValidationIssue'
+
+    ValidationIssue:
+      type: object
+      additionalProperties: false
+      required: [rule]
+      properties:
+        field:
+          type: string
+          description: The field, as a dotted path (`contentType`). Absent when the problem is the whole value, such as an invalid `{id}`.
+          examples: [contentType]
+        rule:
+          type: string
+          description: |
+            What is wrong with it: `invalid_type`, `invalid_value` (not one of the allowed values),
+            `invalid_format`, `too_small`, `too_big`, `unrecognized_keys` (a field that shouldn't be sent).
+          examples: [invalid_value]
+
+    FileTooLargeError:
+      type: object
+      additionalProperties: false
+      required: [statusCode, code, size, maxSize]
+      properties:
+        statusCode:
+          type: integer
+          const: 413
+        code:
+          type: string
+          const: file_too_large
+        size:
+          type: integer
+          description: The declared size, in bytes.
+        maxSize:
+          type: integer
+          description: The largest size accepted, in bytes.
+
+    SizeMismatchError:
+      type: object
+      additionalProperties: false
+      required: [statusCode, code, declaredSize, uploadedSize]
+      properties:
+        statusCode:
+          type: integer
+          const: 422
+        code:
+          type: string
+          const: size_mismatch
+        declaredSize:
+          type: integer
+          description: Bytes, as declared when the file was created.
+        uploadedSize:
+          type: integer
+          description: Bytes that arrived. Usually an interrupted upload; try again.
+
+    ContentMismatchError:
+      type: object
+      additionalProperties: false
+      required: [statusCode, code, declaredType, detectedType]
+      properties:
+        statusCode:
+          type: integer
+          const: 422
+        code:
+          type: string
+          const: content_mismatch
+        declaredType:
+          $ref: '#/components/schemas/AcceptedContentType'
+        detectedType:
+          type: [string, 'null']
+          description: What the first bytes say the file really is, or `null` when they match no known type.
+          examples: [image/png]
+
+    TooManyRequestsError:
+      type: object
+      additionalProperties: false
+      required: [statusCode, code, retryAfterSeconds]
+      properties:
+        statusCode:
+          type: integer
+          const: 429
+        code:
+          type: string
+          const: too_many_requests
+        retryAfterSeconds:
+          type: integer
+          minimum: 0
+          description: Also sent as the `Retry-After` header.
